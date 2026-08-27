@@ -24,7 +24,7 @@ atproto>=0.0.45
 # Data Processing & Spreadsheet (Affiliate Data & Supabase Tools)
 numpy>=1.26.0
 pandas>=3.0.5
-openpyxl>=3.1.0
+openpyxl>=3.1.5
 et_xmlfile>=2.0.0
 
 # Utilities & Logging
