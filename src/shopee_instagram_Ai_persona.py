@@ -3,28 +3,32 @@
 Shopee Instagram & Pinterest AI Persona Engine (Abang Din Style)
 Lokasi Fail: src/shopee_instagram_Ai_persona.py
 
-Ciri-ciri Penambahbaikan (Tuned):
-1. Sistem Dual-Model Failover: Mencuba model utama (SHOPEE_OPENROUTER_MODEL / OPENROUTER_MODEL)
-   dan beralih secara automatik ke model sandaran (FALLBACK) jika berlaku HTTP 429 / 503.
-2. Exponential Backoff & Pacing Delay: Menambah jeda masa rehat automatik apabila menerima
-   respons 429/503 sebelum mencuba pusingan seterusnya bagi mengelakkan sekatan OpenRouter.
-3. Sifar Penalti Inferens: Membuang frequency_penalty dan presence_penalty untuk kestabilan model.
-4. Penapis Anti-Thinking & Glitch Scrubber: Menapis blok pemikiran (<think>...</think>), draf analisis,
-   dan token rosak sebelum membina ulasan.
-5. Footer Terkunci Rasmi: Ulasan padat 180-240 aksara + pautan/kata kunci Telegram + hashtags (380-460 aksara).
+Hierarki Pelaksanaan:
+1. Keutamaan Utama: Local LLM (Qwen3.5-4B-GGUF) - 5x Percubaan.
+2. Fallback OpenRouter:
+   - Primary Model: 3x cubaan (sela 2s)
+   - Fallback Model 1: 2x cubaan (sela 2s)
+   - Fallback Model 2: 2x cubaan (sela 2s)
+   - Fallback Model 3: 2x cubaan (sela 2s)
+3. Footer Terkunci Rasmi: Ulasan padat 180-240 aksara + Pautan & Kata Kunci Telegram + Hashtags (Maksimum <= 480 aksara).
 """
 
 import os
 import re
+import sys
 import time
 import requests
+import importlib.util
 from collections import Counter
 from pathlib import Path
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, Tuple, Callable
 from dotenv import load_dotenv
 
 # 1. Konfigurasi Laluan Projek & Environment
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 env_local = PROJECT_ROOT / ".env.local"
 if env_local.exists():
     load_dotenv(dotenv_path=env_local)
@@ -58,6 +62,23 @@ ARAHAN PANTANGAN KETAT:
 - DILARANG menggunakan perkataan Bahasa Indonesia ("bisa", "banget", "nggak", "kamu", "anda").
 - TERUS TULIS AYAT ULASAN TANPA sebarang mukadimah AI (DILARANG tulis "Berikut ulasan...", "Caption:", proses pemikiran, dll).
 """
+
+
+def _load_local_llm_function() -> Optional[Callable]:
+    """Memuatkan fungsi query_local_qwen35 secara dinamik daripada src/locallm_Qwen3.5-4B-GGUF.py."""
+    try:
+        module_path = PROJECT_ROOT / "src" / "locallm_Qwen3.5-4B-GGUF.py"
+        if not module_path.exists():
+            return None
+
+        spec = importlib.util.spec_from_file_location("local_qwen_engine", str(module_path))
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return getattr(mod, "query_local_qwen35", None)
+    except Exception as e:
+        print(f"⚠️ [IG AI] Modul tempatan Qwen3.5 tidak dapat dimuatkan: {e}")
+    return None
 
 
 def clean_glitches_and_meta_chatter(text: str) -> str:
@@ -131,7 +152,6 @@ def is_valid_ig_body(text: str, min_len: int = 80, max_len: int = 320) -> bool:
     if "<pad>" in text.lower() or "<unk>" in text.lower():
         return False
 
-    # Mengesan jika ada perkataan berulang lebih 3 kali berturut-turut
     if re.search(r'(\b\w+\b)(?:\s+\1){2,}', text, flags=re.IGNORECASE):
         return False
 
@@ -162,27 +182,67 @@ def is_valid_ig_body(text: str, min_len: int = 80, max_len: int = 320) -> bool:
 
 
 class ShopeeInstagramAIPersona:
-    """Enjin AI Persona Instagram & Pinterest khusus untuk produk affiliate Shopee dengan Failover."""
+    """Enjin AI Persona Instagram & Pinterest dengan Keutamaan Local LLM & Multi-tier OpenRouter Fallback."""
 
     def __init__(self):
         self.base_url = (os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").strip().rstrip("/")
+        self.api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+
+        # Susunan Model OpenRouter Mengikut Keutamaan
         self.model_primary = (
-            os.getenv("SHOPEE_OPENROUTER_MODEL", "").strip()
+            os.getenv("OPENROUTER_MODEL_PRIMARY", "").strip()
+            or os.getenv("SHOPEE_OPENROUTER_MODEL", "").strip()
             or os.getenv("OPENROUTER_MODEL", "").strip()
         )
-        self.model_fallback = (
-            os.getenv("SHOPEE_OPENROUTER_MODEL_FALLBACK", "").strip()
+        self.model_fallback_1 = (
+            os.getenv("OPENROUTER_MODEL_FALLBACK_1", "").strip()
+            or os.getenv("SHOPEE_OPENROUTER_MODEL_FALLBACK", "").strip()
             or os.getenv("OPENROUTER_MODEL_FALLBACK", "").strip()
         )
-        self.api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-        self.temperature = 0.65
-        self.max_tokens = 350
-        self.cooldown_delay = 3.5
+        self.model_fallback_2 = os.getenv("OPENROUTER_MODEL_FALLBACK_2", "").strip()
+        self.model_fallback_3 = os.getenv("OPENROUTER_MODEL_FALLBACK_3", "").strip()
 
-    def _call_llm_api(self, model_name: str, system_prompt: str, user_prompt: str) -> Tuple[bool, Optional[str], str]:
-        """Memanggil endpoint OpenRouter API dengan mekanisme auto-backoff rehat."""
+        # Pemuat Local LLM
+        self.local_query_fn = _load_local_llm_function()
+
+    def _call_local_llm(self, system_prompt: str, user_prompt: str) -> Tuple[bool, Optional[str]]:
+        """Mencuba janaan teks melalui Local LLM Qwen3.5-4B GGUF sehingga 5x percubaan."""
+        if self.local_query_fn is None:
+            self.local_query_fn = _load_local_llm_function()
+
+        if self.local_query_fn is None:
+            return False, None
+
+        for attempt in range(1, 6):
+            print(f"🏠 [IG AI LOCAL] Mencuba Local LLM Qwen3.5 (Percubaan {attempt}/5)...")
+            try:
+                ok, raw_text, meta = self.local_query_fn(
+                    prompt=user_prompt,
+                    system_prompt=system_prompt,
+                    max_tokens=350,
+                    temperature=0.7,
+                    enable_thinking=False
+                )
+                if ok and raw_text:
+                    cleaned_body = clean_glitches_and_meta_chatter(raw_text)
+                    if is_valid_ig_body(cleaned_body):
+                        print(f"✅ [IG AI LOCAL SUCCESS] Janaan Tempatan Berjaya ({meta.get('elapsed_seconds', 0)}s | {len(cleaned_body)} aksara).")
+                        return True, cleaned_body
+                    else:
+                        print(f"⚠️ [IG AI LOCAL WARN] Percubaan {attempt} tidak melepasi tapisan kualiti teks.")
+                else:
+                    print(f"⚠️ [IG AI LOCAL WARN] Ralat inferens tempatan: {raw_text}")
+            except Exception as e:
+                print(f"❌ [IG AI LOCAL EXCEPTION] Percubaan {attempt}: {e}")
+
+            time.sleep(1)
+
+        return False, None
+
+    def _call_openrouter_api(self, model_name: str, system_prompt: str, user_prompt: str, max_retries: int = 2) -> Tuple[bool, Optional[str]]:
+        """Memanggil endpoint OpenRouter API dengan kawalan sela masa dan percubaan semula."""
         if not self.base_url or not self.api_key or not model_name:
-            return False, None, "Konfigurasi OpenRouter (Base URL, API Key, Model) tidak lengkap."
+            return False, None
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -197,39 +257,36 @@ class ShopeeInstagramAIPersona:
                 {"role": "system", "content": system_prompt.strip()},
                 {"role": "user", "content": user_prompt.strip()},
             ],
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
+            "temperature": 0.65,
+            "max_tokens": 350,
         }
 
         url = f"{self.base_url}/chat/completions"
 
-        for attempt in range(2):
+        for attempt in range(1, max_retries + 1):
             try:
                 res = requests.post(url, headers=headers, json=payload, timeout=25)
                 res.encoding = "utf-8"
 
                 if res.status_code in [429, 502, 503]:
-                    wait_sec = 6 * (attempt + 1)
-                    print(f"  ⚠️ [SHOPEE IG AI {res.status_code}] Model '{model_name}' sesak/rehat. Menunggu {wait_sec}s...")
-                    time.sleep(wait_sec)
+                    print(f"  ⚠️ [IG AI HTTP {res.status_code}] Model '{model_name}' sesak. Menunggu 2 saat (Percubaan {attempt}/{max_retries})...")
+                    time.sleep(2)
                     continue
 
                 if res.status_code == 200:
                     data = res.json()
                     if "choices" in data and len(data["choices"]) > 0:
                         content = data["choices"][0]["message"]["content"].strip()
-                        time.sleep(self.cooldown_delay)
-                        return True, content, "Berjaya"
+                        return True, content
                 else:
-                    err_snippet = res.text[:120]
-                    print(f"  ⚠️ [SHOPEE IG AI HTTP {res.status_code}]: {err_snippet}")
+                    print(f"  ⚠️ [IG AI HTTP {res.status_code}]: {res.text[:100]}")
                     time.sleep(2)
 
             except Exception as e:
-                print(f"  ⚠️ [SHOPEE IG AI EXCEPTION]: {e}")
+                print(f"  ⚠️ [IG AI EXCEPTION]: {e}")
                 time.sleep(2)
 
-        return False, None, f"Gagal mendapatkan respon daripada model {model_name}"
+        return False, None
 
     def generate_caption(self, product_data: Dict[str, Any]) -> Tuple[bool, str]:
         """
@@ -273,10 +330,6 @@ class ShopeeInstagramAIPersona:
         )
         fallback_full = f"{fallback_body}\n\n{locked_footer}"
 
-        if not self.api_key:
-            print("⚠️ [SHOPEE IG AI WARN] Kunci OpenRouter tiada, menggunakan kapsyen sandaran.")
-            return True, fallback_full
-
         user_prompt = f"""
 Sila hasilkan 1 ulasan padu (180 - 240 aksara) untuk produk ini:
 - Produk: {clean_title}
@@ -291,11 +344,35 @@ Baris 2 & 3: Tepat 2 poin kelebihan utama menggunakan simbol bullet (•).
 Peringatan: JANGAN letak pautan atau hashtag. Tulis badan ulasan sahaja.
 """
 
-        models_queue = [m for m in [self.model_primary, self.model_fallback] if m]
+        # =====================================================================
+        # TIER 1: CUBA LOCAL LLM (5X RETRY)
+        # =====================================================================
+        local_ok, local_body = self._call_local_llm(SYSTEM_PROMPT, user_prompt)
+        if local_ok and local_body:
+            full_caption = f"{local_body}\n\n{locked_footer}"
+            if len(full_caption) > 480:
+                max_body = 480 - len(locked_footer) - 6
+                trimmed_body = local_body[:max_body].rsplit(" ", 1)[0] + "..."
+                full_caption = f"{trimmed_body}\n\n{locked_footer}"
+            return True, full_caption
 
-        for model_idx, current_model in enumerate(models_queue, 1):
-            print(f"📸 [SHOPEE IG AI] Mencuba Model {model_idx}/{len(models_queue)}: '{current_model}'...")
-            ok_call, raw_content, msg = self._call_llm_api(current_model, SYSTEM_PROMPT, user_prompt)
+        print("🌐 [IG AI NOTICE] Local LLM tidak tersedia atau gagal. Mengaktifkan saluran OpenRouter...")
+
+        # =====================================================================
+        # TIER 2: FALLBACK OPENROUTER PIPELINE
+        # =====================================================================
+        openrouter_pipeline = [
+            (self.model_primary, 3, "Primary"),
+            (self.model_fallback_1, 2, "Fallback 1"),
+            (self.model_fallback_2, 2, "Fallback 2"),
+            (self.model_fallback_3, 2, "Fallback 3"),
+        ]
+
+        active_models = [(m, retries, label) for m, retries, label in openrouter_pipeline if m]
+
+        for model_name, retries, label in active_models:
+            print(f"📸 [IG AI OPENROUTER] Mencuba Model [{label}]: '{model_name}' ({retries}x cubaan, sela 2s)...")
+            ok_call, raw_content = self._call_openrouter_api(model_name, SYSTEM_PROMPT, user_prompt, max_retries=retries)
 
             if ok_call and raw_content:
                 cleaned_body = clean_glitches_and_meta_chatter(raw_content)
@@ -309,12 +386,15 @@ Peringatan: JANGAN letak pautan atau hashtag. Tulis badan ulasan sahaja.
                         trimmed_body = cleaned_body[:max_body].rsplit(" ", 1)[0] + "..."
                         full_caption = f"{trimmed_body}\n\n{locked_footer}"
 
-                    print(f"✅ [SHOPEE IG AI SUCCESS] Kapsyen Instagram berjaya dijana ({len(full_caption)} aksara | Model: '{current_model}').")
+                    print(f"✅ [IG AI SUCCESS] Kapsyen Instagram berjaya dijana ({len(full_caption)} aksara | Model: '{model_name}').")
                     return True, full_caption
                 else:
-                    print(f"⚠️ [SHOPEE IG AI GUARDRAIL REJECT]: Teks ulasan tidak melepasi kriteria kualiti.")
+                    print(f"⚠️ [IG AI GUARDRAIL REJECT]: Teks ulasan tidak melepasi kriteria kualiti.")
 
-        print("🛡️ [SHOPEE IG AI FALLBACK] Mengaktifkan kapsyen Instagram sandaran bersih.")
+        # =====================================================================
+        # TIER 3: STATIK FALLBACK KESELAMATAN
+        # =====================================================================
+        print("🛡️ [IG AI FALLBACK] Mengaktifkan kapsyen Instagram sandaran bersih.")
         return True, fallback_full
 
     def generate_affiliate_caption(self, product_data: Dict[str, Any]) -> str:
