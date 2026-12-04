@@ -4,7 +4,7 @@ Shopee Auto-Poster Pipeline: Comprehensive Local Test Runner
 Lokasi Fail: bin/run_shopee_all_step_test.py
 
 Aliran Larian Ujian (Sequential Debugging Steps):
-- Step 0: Semakan ketersediaan pembolehubah persekitaran (.env.local) termasuk Backblaze B2 Bridge.
+- Step 0: Semakan ketersediaan persekitaran (.env.local), Enjin Local LLM GGUF, Redis Dynamic Token & API keys.
 - Step 1 & 2: Pemilihan produk Supabase, penapisan Redis/Vector & janaan kapsyen 4 platform AI.
 - Step 3A - 3D: Larian pemposan media sosial (Facebook Page, Meta Threads, Instagram via B2 Bridge, Bluesky).
 - Step 4 - 8: Laporan audit Telegram, semakan Safety Gatekeeper, komit kunci Redis, embedding Vector DB, kemas kini Supabase & pembersihan payload.
@@ -51,15 +51,23 @@ def print_banner(title: str, color: str = CYAN):
 def check_environment_variables() -> bool:
     """Menyemak status ketersediaan semua kunci API penting sebelum memulakan ujian."""
     print_banner("STEP 0: PRE-FLIGHT ENVIRONMENT & CONFIG CHECK", YELLOW)
-    
+
+    # 1. Semak Enjin Local LLM
+    local_llm_path = PROJECT_ROOT / "src" / "locallm_Qwen3.5-4B-GGUF.py"
+    if local_llm_path.exists():
+        print(f"  {GREEN}✔ [Local LLM Engine]{RESET} Fail modul tempatan sedia ({local_llm_path.name}).")
+    else:
+        print(f"  {YELLOW}⚠ [Local LLM Engine]{RESET} Modul {local_llm_path.name} tidak ditemui.")
+
+    # 2. Senarai Semakan Perkhidmatan
     required_keys = {
         "Supabase Database": ["SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"],
         "Upstash Redis": ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"],
         "Upstash Vector": ["UPSTASH_VECTOR_REST_URL", "UPSTASH_VECTOR_REST_TOKEN"],
-        "OpenRouter AI": ["OPENROUTER_BASE_URL", "OPENROUTER_MODEL", "OPENROUTER_API_KEY"],
+        "OpenRouter AI (Fallback)": ["OPENROUTER_BASE_URL", "OPENROUTER_API_KEY"],
         "Telegram Audit": ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"],
         "Facebook Page": ["FACEBOOK_PAGE_ID", "FACEBOOK_PAGE_ACCESS_TOKEN"],
-        "Meta Threads": ["THREADS_USER_ID", "THREADS_ACCESS_TOKEN"],
+        "Meta Threads": ["THREADS_USER_ID"],
         "Instagram Business": ["INSTAGRAM_ACCOUNT_ID", "INSTAGRAM_ACCESS_TOKEN"],
         "Backblaze B2 (IG Bridge)": ["B2_ACC1_KEY_ID", "B2_ACC1_APPLICATION_KEY", "B2_ACC1_BUCKET_ID", "B2_ACC1_BUCKET_NAME"],
         "Bluesky Social": ["BLUESKY_HANDLE", "BLUESKY_APP_PASSWORD"]
@@ -69,7 +77,6 @@ def check_environment_variables() -> bool:
     for service, keys in required_keys.items():
         missing = []
         for k in keys:
-            # Semak kunci utama atau alternatif
             val = os.getenv(k, "").strip()
             if not val:
                 if k == "FACEBOOK_PAGE_ACCESS_TOKEN":
@@ -88,16 +95,31 @@ def check_environment_variables() -> bool:
                     val = os.getenv("B2_BUCKET_ID", "").strip()
                 elif k == "B2_ACC1_BUCKET_NAME":
                     val = os.getenv("B2_BUCKET_NAME", "").strip()
-            
+
             if not val:
                 missing.append(k)
 
         if not missing:
-            print(f"  {GREEN}✔ [{service}]{RESET} Kunci lengkap.")
+            print(f"  {GREEN}✔ [{service}]{RESET} Kunci asas lengkap.")
         else:
             print(f"  {YELLOW}⚠ [{service}]{RESET} Kunci tidak lengkap: {', '.join(missing)}")
-            if service in ["Supabase Database", "Upstash Redis", "Upstash Vector", "OpenRouter AI"]:
+            if service in ["Supabase Database", "Upstash Redis", "Upstash Vector"]:
                 all_ok = False
+
+    # 3. Semakan Khas Model OpenRouter (Primary / Fallback)
+    or_models = [
+        os.getenv("OPENROUTER_MODEL_PRIMARY", "").strip(),
+        os.getenv("SHOPEE_OPENROUTER_MODEL", "").strip(),
+        os.getenv("OPENROUTER_MODEL", "").strip(),
+        os.getenv("OPENROUTER_MODEL_FALLBACK_1", "").strip(),
+        os.getenv("OPENROUTER_MODEL_FALLBACK_2", "").strip(),
+        os.getenv("OPENROUTER_MODEL_FALLBACK_3", "").strip(),
+    ]
+    configured_models = [m for m in or_models if m]
+    if configured_models:
+        print(f"  {GREEN}✔ [OpenRouter Models]{RESET} {len(configured_models)} model sandaran dikonfigurasi.")
+    else:
+        print(f"  {YELLOW}⚠ [OpenRouter Models]{RESET} Tiada nama model OpenRouter dikonfigurasi dalam .env.local.")
 
     return all_ok
 
@@ -109,7 +131,7 @@ def run_full_pipeline_test():
     # 1. Semakan Awal Persekitaran
     env_ready = check_environment_variables()
     if not env_ready:
-        print(f"\n{RED}❌ [ABORT] Kunci pangkalan data atau AI teras tidak lengkap dalam .env.local!{RESET}")
+        print(f"\n{RED}❌ [ABORT] Kunci pangkalan data teras tidak lengkap dalam .env.local!{RESET}")
         sys.exit(1)
 
     step_results = {}
@@ -125,7 +147,7 @@ def run_full_pipeline_test():
         if PAYLOAD_FILE.exists():
             with open(PAYLOAD_FILE, "r", encoding="utf-8") as f:
                 payload = json.load(f)
-            
+
             print(f"\n{GREEN}✔ [STEP 1 & 2 SUCCESS]{RESET} Payload sementara berjaya dijana:")
             print(f"   🆔 ID       : {payload.get('product_id')}")
             print(f"   📦 Nama     : {payload.get('product_name')}")
@@ -148,7 +170,7 @@ def run_full_pipeline_test():
     try:
         from bin.run_shopee_post_facebook import run_facebook_posting
         run_facebook_posting()
-        
+
         with open(PAYLOAD_FILE, "r", encoding="utf-8") as f:
             fb_status = json.load(f).get("post_results", {}).get("facebook", {}).get("status")
         step_results["Step 3A (Facebook)"] = "SUCCESS" if fb_status == "success" else f"FAILED ({fb_status})"
@@ -163,7 +185,7 @@ def run_full_pipeline_test():
     try:
         from bin.run_shopee_post_threads import run_threads_posting
         run_threads_posting()
-        
+
         with open(PAYLOAD_FILE, "r", encoding="utf-8") as f:
             th_status = json.load(f).get("post_results", {}).get("threads", {}).get("status")
         step_results["Step 3B (Threads)"] = "SUCCESS" if th_status == "success" else f"FAILED ({th_status})"
@@ -178,7 +200,7 @@ def run_full_pipeline_test():
     try:
         from bin.run_shopee_post_instagram import run_instagram_posting
         run_instagram_posting()
-        
+
         with open(PAYLOAD_FILE, "r", encoding="utf-8") as f:
             ig_status = json.load(f).get("post_results", {}).get("instagram", {}).get("status")
         step_results["Step 3C (Instagram)"] = "SUCCESS" if ig_status == "success" else f"FAILED ({ig_status})"
@@ -193,7 +215,7 @@ def run_full_pipeline_test():
     try:
         from bin.run_shopee_post_bluesky import run_bluesky_posting
         run_bluesky_posting()
-        
+
         with open(PAYLOAD_FILE, "r", encoding="utf-8") as f:
             bs_status = json.load(f).get("post_results", {}).get("bluesky", {}).get("status")
         step_results["Step 3D (Bluesky)"] = "SUCCESS" if bs_status == "success" else f"FAILED ({bs_status})"
