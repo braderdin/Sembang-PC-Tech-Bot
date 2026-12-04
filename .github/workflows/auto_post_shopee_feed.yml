@@ -9,31 +9,66 @@ on:
 jobs:
   auto-post-shopee-job:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
+      # 1. Bina 10GB Swap Memory untuk mengelakkan ralat OOM semasa inferens Local LLM GGUF
+      - name: 🛠️ Bina 10GB Swap Memory di Runner
+        run: |
+          echo "=== MEMORI RUNNER ASAL ==="
+          free -h
+          sudo swapoff -a || true
+          sudo fallocate -l 10G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          sudo sysctl vm.swappiness=60
+          echo "=== MEMORI SELEPAS 10GB SWAP DIAKTIFKAN ==="
+          free -h
+
+      # 2. Pasang Persekitaran Python 3.11
       - name: Set up Python Environment
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: 'pip'
 
+      # 3. Pulihkan Cache Pip & Model Weights Hugging Face
+      - name: ⚡ Pulihkan Cache (Pip & Hugging Face Model Weights)
+        id: pipeline-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/huggingface
+          key: ${{ runner.os }}-ircm-cache-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-ircm-cache-
+
+      # 4. Pasang Pustaka Python
       - name: Install Python Dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      # 5. Penyediaan Produk & Penjanaan Kapsyen AI (Local LLM 5x -> OpenRouter Fallback)
       - name: Step 1 & 2 - Prepare Shopee Product & Generate AI Captions
         env:
-          # OpenRouter AI Persona Engine (Shopee Dedicated & General Fallback)
+          # OpenRouter AI Persona Engine (Model Utama & Fallback Bertingkat)
           OPENROUTER_BASE_URL: ${{ secrets.OPENROUTER_BASE_URL }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL_PRIMARY: ${{ secrets.OPENROUTER_MODEL_PRIMARY }}
+          OPENROUTER_MODEL_FALLBACK_1: ${{ secrets.OPENROUTER_MODEL_FALLBACK_1 }}
+          OPENROUTER_MODEL_FALLBACK_2: ${{ secrets.OPENROUTER_MODEL_FALLBACK_2 }}
+          OPENROUTER_MODEL_FALLBACK_3: ${{ secrets.OPENROUTER_MODEL_FALLBACK_3 }}
+          
+          # Alias Kunci Keserasian Sedia Ada
           SHOPEE_OPENROUTER_MODEL: ${{ secrets.SHOPEE_OPENROUTER_MODEL }}
           SHOPEE_OPENROUTER_MODEL_FALLBACK: ${{ secrets.SHOPEE_OPENROUTER_MODEL_FALLBACK }}
           OPENROUTER_MODEL: ${{ secrets.OPENROUTER_MODEL }}
           OPENROUTER_MODEL_FALLBACK: ${{ secrets.OPENROUTER_MODEL_FALLBACK }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
 
           # Supabase Database Backend
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -48,6 +83,7 @@ jobs:
         run: |
           python bin/run_shopee_prepare_and_generate.py
 
+      # 6. Pemposan ke Facebook Page Feed
       - name: Step 3A - Post to Facebook Page Feed
         env:
           FACEBOOK_PAGE_ID: ${{ secrets.FACEBOOK_PAGE_ID }}
@@ -58,14 +94,18 @@ jobs:
         run: |
           python bin/run_shopee_post_facebook.py
 
+      # 7. Pemposan ke Meta Threads Feed (Membaca Token Dinamik dari Redis)
       - name: Step 3B - Post to Meta Threads Feed
         env:
           THREADS_USER_ID: ${{ secrets.THREADS_USER_ID }}
           THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
           META_PAGE_ACCESS_TOKEN: ${{ secrets.META_PAGE_ACCESS_TOKEN }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
         run: |
           python bin/run_shopee_post_threads.py
 
+      # 8. Pemposan ke Instagram Feed via Backblaze B2 Bridge
       - name: Step 3C - Post to Instagram Feed
         env:
           INSTAGRAM_ACCOUNT_ID: ${{ secrets.INSTAGRAM_ACCOUNT_ID }}
@@ -81,6 +121,7 @@ jobs:
         run: |
           python bin/run_shopee_post_instagram.py
 
+      # 9. Pemposan ke Bluesky Social Feed
       - name: Step 3D - Post to Bluesky Feed
         env:
           BLUESKY_HANDLE: ${{ secrets.BLUESKY_HANDLE }}
@@ -88,6 +129,7 @@ jobs:
         run: |
           python bin/run_shopee_post_bluesky.py
 
+      # 10. Laporan Audit Telegram, Gatekeeper & Transaksi Komit Pangkalan Data
       - name: Step 4 to 8 - Telegram Audit, Safety Gatekeeper & Database Commit
         env:
           # Telegram Audit Channel/Admin

@@ -1,194 +1,220 @@
 #!/usr/bin/env python3
 """
-Reddit Tech Storyteller Engine: Meta Threads AI Persona Module
-Lokasi Fail: src/reddit_thread_Ai_persona.py
+Shopee Threads AI Persona Engine (Sembang PC & Tech Malaysia)
+Lokasi Fail: src/shopee_thread_Ai_persona.py
 
-Ciri-ciri Penambahbaikan (Tuned):
-1. Mikro-Blog Spontan & Bernyawa: Menghapuskan nada kaku skema templat dan memberi ruang ulasan spontan, reaksi santai, atau celoteh tech Abang Din yang mencuit hati di Meta Threads.
-2. Dinamik 100% (Sifar Hardcode Model): Membaca REDDIT_OPENROUTER_MODEL, REDDIT_OPENROUTER_MODEL_FALLBACK, dan fallback am OPENROUTER_MODEL daripada persekitaran.
-3. Penapis Anti-Thinking & Reasoning Scrubber: Membuang tag <think>...</think>, perenggan analisis draf, dan token LLM rosak secara agresif.
-4. Penyingkiran Penalti Inferens: Membuang parameter presence_penalty dan frequency_penalty untuk keserasian optimum pelayan OpenRouter.
-5. Kawalan Had Siling Ketat (<= 480 Aksara): Menjamin mikro-blog padat, spontan, dan berbisa tanpa risiko teks terpotong di Meta Threads.
+Hierarki Pelaksanaan:
+1. Keutamaan Utama: Local LLM (Qwen3.5-4B-GGUF) - 5x Percubaan.
+2. Fallback OpenRouter:
+   - Primary Model: 3x cubaan (sela 2s)
+   - Fallback Model 1: 2x cubaan (sela 2s)
+   - Fallback Model 2: 2x cubaan (sela 2s)
+   - Fallback Model 3: 2x cubaan (sela 2s)
+3. Fallback Statik Bersih (Had ketat <= 480 aksara).
 """
 
 import os
 import re
+import sys
 import time
 import requests
-from collections import Counter
-from datetime import datetime, timezone, timedelta
-from typing import Dict, Any, Tuple, Optional
+import importlib.util
+from pathlib import Path
+from typing import Dict, Any, Optional, Tuple, Callable
+from dotenv import load_dotenv
 
-# =============================================================================
-# 1. TETAPAN TEMPORAL MYT & GUARDRAILS BAHASA
-# =============================================================================
-MYT_TIMEZONE = timezone(timedelta(hours=8))
+# 1. Konfigurasi Laluan Projek & Environment
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-NAMA_HARI_MALAY = {
-    "Monday": "Isnin", "Tuesday": "Selasa", "Wednesday": "Rabu",
-    "Thursday": "Khamis", "Friday": "Jumaat", "Saturday": "Sabtu", "Sunday": "Ahad"
-}
+env_local = PROJECT_ROOT / ".env.local"
+if env_local.exists():
+    load_dotenv(dotenv_path=env_local)
+else:
+    load_dotenv()
 
-NAMA_BULAN_MALAY = {
-    1: "Januari", 2: "Februari", 3: "Mac", 4: "April",
-    5: "Mei", 6: "Jun", 7: "Julai", 8: "Ogos",
-    9: "September", 10: "Oktober", 11: "November", 12: "Disember"
-}
-
+# Senarai kata sauh Bahasa Melayu untuk pengesahan kualiti Threads
 MALAY_ANCHOR_WORDS = {
     "yang", "dan", "di", "ke", "kat", "ni", "tu", "dah", "nak", "ada",
     "kita", "korang", "saya", "buat", "bila", "dengan", "pun", "rasa",
     "meja", "setup", "pc", "kerja", "santai", "tengok", "dalam", "untuk",
-    "tak", "bukan", "memang", "lagi", "padu", "kemas", "hujung", "minggu",
-    "malam", "pagi", "petang", "gajet", "murah", "berbaloi", "cerita", "abang", "layan"
+    "tak", "bukan", "memang", "lagi", "padu", "mantap", "kemas", "berbaloi"
 }
 
-FORBIDDEN_WORDS = {
-    "bisa", "banget", "nggak", "ngak", "gimana", "komputer jinjing",
-    "unduh", "unggah", "ponsel", "kamu", "anda"
-}
+SYSTEM_PROMPT = """
+Anda ialah Tech Specialist Malaysia yang menulis ulasan pantas (quick racun tech) di Meta Threads untuk "Sembang PC & Tech Malaysia".
+Format penulisan anda ialah MIKRO-BLOG: Ringkas, Padat, Santai, Spontan, dan Berbisa.
+
+GAYA BAHASA & STRUKTUR KAPSYEN:
+1. BAHASA: 100% Bahasa Melayu santai harian komuniti PC/Tech tempatan ("Barang padu ni guys...", "Korang yang tengah nak upgrade meja...", "Kemas gila setup lepas pasang ni").
+2. DILARANG SAMA SEKALI guna bahasa kaku atau perkataan Indonesia ("bisa", "banget", "nggak").
+3. STRUKTUR TEKS (HAD KETAT: 180 HINGGA 260 AKSARA SAHAJA):
+   - Ulas 1 hingga 2 kelebihan utama produk ini dengan pantas.
+   - Akhiri teks dengan 1 soalan santai untuk memancing interaksi & komen pengikut di Threads.
+4. ARAHAN PANTANGAN KETAT:
+   - DILARANG meletakkan link/URL di dalam jawapan AI (link akan dimasukkan secara automatik oleh skrip).
+   - DILARANG letak sebarang hashtag di dalam teks janaan AI.
+   - TERUS TULIS AYAT KANDUNGAN tanpa sebarang mukadimah pembantu AI.
+"""
 
 
-def get_current_myt_details() -> Dict[str, Any]:
-    """Membina format terperinci masa semasa di Malaysia (MYT / UTC+8)."""
-    now = datetime.now(MYT_TIMEZONE)
-    day_en = now.strftime("%A")
-    day_my = NAMA_HARI_MALAY.get(day_en, day_en)
-    month_my = NAMA_BULAN_MALAY.get(now.month, now.strftime("%B"))
+def _load_local_llm_function() -> Optional[Callable]:
+    """Memuatkan fungsi query_local_qwen35 secara dinamik daripada src/locallm_Qwen3.5-4B-GGUF.py."""
+    try:
+        module_path = PROJECT_ROOT / "src" / "locallm_Qwen3.5-4B-GGUF.py"
+        if not module_path.exists():
+            return None
 
-    hour = now.hour
-    if 4 <= hour < 12:
-        slot_desc = "Pagi (Mood Produktif, Segar & Fikiran Jelas)"
-    elif 12 <= hour < 17:
-        slot_desc = "Petang (Mood Aliran Kerja IT & Eksperimen PC)"
-    elif 17 <= hour < 21:
-        slot_desc = "Malam Awal (Mood Lepak Santai Borak Tech)"
-    else:
-        slot_desc = "Larut Malam (Mood Santai Kopi, Setup Estetik & Nostalgia)"
-
-    return {
-        "full_date_str": f"{now.day} {month_my} {now.year}",
-        "time_str": now.strftime("%I:%M %p"),
-        "day_my": day_my,
-        "year": now.year,
-        "slot_desc": slot_desc,
-        "formatted_context": f"{day_my}, {now.day} {month_my} {now.year}, {now.strftime('%I:%M %p')} MYT ({slot_desc})"
-    }
+        spec = importlib.util.spec_from_file_location("local_qwen_engine", str(module_path))
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return getattr(mod, "query_local_qwen35", None)
+    except Exception as e:
+        print(f"⚠️ [THREADS AI] Modul tempatan Qwen3.5 tidak dapat dimuatkan: {e}")
+    return None
 
 
 def clean_threads_text(text: str) -> str:
-    """
-    Membersihkan token LLM, tag pemikiran reasoning (<think>),
-    mojibake, dan merapikan susunan teks Threads.
-    """
+    """Membersihkan token LLM, reasoning tag, simbol mojibake, dan merapikan susunan teks Threads."""
     if not text:
         return ""
 
-    # 1. Buang sebarang blok pemikiran model reasoning
+    # 1. Buang tag pemikiran reasoning model AI
     text = re.sub(r'<think>[\s\S]*?</think>', '', text, flags=re.IGNORECASE)
-    text = re.sub(r'(?i)here\'?s\s+a\s+thinking\s+process[\s\S]*?\n\n', '', text)
-    text = re.sub(r'(?i)^\s*analyze\s+the\s+request[\s\S]*?\n\n', '', text)
-    text = re.sub(r'(?i)^\s*1\.\s*\*\*analyze\s+the\s+request\*\*[\s\S]*?\n\n', '', text)
 
     # 2. Buang token khas LLM
     text = re.sub(r'<pad>|<unk>|<s>|</s>|\[PAD\]|\[UNK\]|<\|.*?\|>', '', text, flags=re.IGNORECASE)
+
+    # 3. Buang simbol mojibake / glitch encoding
     text = re.sub(r'[ðâ][\x80-\xbf]{1,4}', '', text)
     text = re.sub(r'[\x80-\x9f]', '', text)
 
-    # 3. Buang mukadimah dan header templat
-    text = re.sub(r'(?i)^\s*(?:yo|hai|salam|hello)?[^\n]*?(?:cadangan|kapsyen|caption|post|threads|hantaran)[^\n]*?\n+', '', text)
+    # 4. Buang mukadimah pembantu AI
+    text = re.sub(r'(?i)^\s*(?:yo|hai|salam|hello)?[^\n]*?(?:cadangan|kapsyen|caption)[^\n]*?\n+', '', text)
     text = re.sub(r'(?i)\*\*caption\s*(?:threads)?\s*:\*\*', '', text)
     text = re.sub(r'\*\*\*', '', text)
-    text = re.sub(r'https?://\S+', '', text)
+
+    # 5. Tapis aksara bukan Rumi jika berlaku glitch
     text = re.sub(r'[^\x00-\x7F\u00C0-\u024F\s.,!?:;\'"()/\-#@+•]', '', text)
 
+    # 6. Susun baris perenggan
     lines = [re.sub(r'[ \t]+', ' ', line).strip() for line in text.splitlines()]
     return "\n".join([line for line in lines if line]).strip()
 
 
-def smart_trim_threads_body(text: str, max_chars: int = 440) -> str:
-    """Memotong teks Threads secara pintar pada tanda baca terakhir."""
+def smart_trim_threads_body(text: str, max_chars: int = 260) -> str:
+    """Memotong teks ulasan Threads secara pintar pada tanda baca terakhir."""
     if not text or len(text) <= max_chars:
         return text
 
     trimmed = text[:max_chars]
-    last_punc = max(trimmed.rfind('.'), trimmed.rfind('?'), trimmed.rfind('!'), trimmed.rfind('\n'))
+    last_punc = max(trimmed.rfind('.'), trimmed.rfind('?'), trimmed.rfind('!'))
 
-    if last_punc != -1 and last_punc > 100:
+    if last_punc != -1 and last_punc > 80:
         return trimmed[:last_punc + 1].strip()
 
     last_space = trimmed.rfind(' ')
     if last_space != -1:
         return trimmed[:last_space].strip() + "..."
-    return trimmed[:max_chars - 3].strip() + "..."
+    return trimmed + "..."
 
 
-def is_valid_threads_caption(text: str, min_len: int = 80) -> Tuple[bool, str]:
-    """Menyemak kualiti mikro-blog Threads dan sifar pengulangan perkataan berlebihan."""
+def is_valid_threads_caption(text: str, min_len: int = 40) -> bool:
+    """Memastikan teks dijana menepati kualiti Bahasa Melayu dan sifar perkataan berulang."""
     if not text or len(text.strip()) < min_len:
-        return False, "Teks terlalu pendek."
-    if len(text.strip()) > 490:
-        return False, f"Teks melebihi had Threads ({len(text.strip())}/480 aksara)."
+        return False
+    if "<pad>" in text.lower() or "<unk>" in text.lower():
+        return False
 
     if re.search(r'(\b\w+\b)(?:\s+\1){2,}', text, flags=re.IGNORECASE):
-        return False, "Dikesan pengulangan perkataan berturut-turut."
-
-    lower_text = text.lower()
-    for forbidden in FORBIDDEN_WORDS:
-        if re.search(r'\b' + re.escape(forbidden) + r'\b', lower_text):
-            return False, f"Dikesan perkataan terlarang: '{forbidden}'."
+        return False
 
     words = [w.lower() for w in re.findall(r'\b[a-zA-Z]+\b', text)]
-    total_words = len(words)
-    if total_words < 12:
-        return False, "Jumlah perkataan terlalu sedikit."
-
-    word_counts = Counter(words)
-    for word, count in word_counts.items():
-        if len(word) >= 3 and count >= 8:
-            return False, f"Perkataan '{word}' berulang {count} kali."
+    if len(words) < 8:
+        return False
 
     unique_words = set(words)
-    if len(unique_words) / total_words < 0.45:
-        return False, "Kosa kata kurang bervariasi."
+    if len(unique_words) / len(words) < 0.45:
+        return False
 
     matching_anchors = unique_words.intersection(MALAY_ANCHOR_WORDS)
     if len(matching_anchors) < 2:
-        return False, "Kekurangan kata sauh Bahasa Melayu."
+        return False
 
-    return True, "Kualiti Sah"
+    return True
 
 
-# =============================================================================
-# 2. KELAS ENJIN AI PERSONA THREADS
-# =============================================================================
-class RedditThreadsAIPersona:
-    """Enjin AI Persona Threads khusus untuk ulasan mikro-blog santai, spontan & berbisa."""
+class ShopeeThreadsAIPersona:
+    """Enjin AI Persona Threads khusus untuk hantaran racun mikro-blog Shopee."""
 
     def __init__(self):
         self.base_url = (os.getenv("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").strip().rstrip("/")
+        self.api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+
+        # Susunan Model OpenRouter Mengikut Keutamaan
         self.model_primary = (
-            os.getenv("REDDIT_OPENROUTER_MODEL", "").strip()
+            os.getenv("OPENROUTER_MODEL_PRIMARY", "").strip()
+            or os.getenv("SHOPEE_OPENROUTER_MODEL", "").strip()
             or os.getenv("OPENROUTER_MODEL", "").strip()
         )
-        self.model_fallback = (
-            os.getenv("REDDIT_OPENROUTER_MODEL_FALLBACK", "").strip()
+        self.model_fallback_1 = (
+            os.getenv("OPENROUTER_MODEL_FALLBACK_1", "").strip()
+            or os.getenv("SHOPEE_OPENROUTER_MODEL_FALLBACK", "").strip()
             or os.getenv("OPENROUTER_MODEL_FALLBACK", "").strip()
         )
-        self.api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
-        self.temperature = 0.7
-        self.max_tokens = 450
-        self.cooldown_delay = 3.5
+        self.model_fallback_2 = os.getenv("OPENROUTER_MODEL_FALLBACK_2", "").strip()
+        self.model_fallback_3 = os.getenv("OPENROUTER_MODEL_FALLBACK_3", "").strip()
 
-    def _call_llm_api(self, model_name: str, system_prompt: str, user_prompt: str) -> Tuple[bool, Optional[str], str]:
+        # Pemuat Local LLM
+        self.local_query_fn = _load_local_llm_function()
+
+    def _call_local_llm(self, system_prompt: str, user_prompt: str, max_body_allowed: int) -> Tuple[bool, Optional[str]]:
+        """Mencuba janaan teks melalui Local LLM Qwen3.5-4B GGUF sehingga 5x percubaan."""
+        if self.local_query_fn is None:
+            self.local_query_fn = _load_local_llm_function()
+
+        if self.local_query_fn is None:
+            return False, None
+
+        for attempt in range(1, 6):
+            print(f"🏠 [THREADS AI LOCAL] Mencuba Local LLM Qwen3.5 (Percubaan {attempt}/5)...")
+            try:
+                ok, raw_text, meta = self.local_query_fn(
+                    prompt=user_prompt,
+                    system_prompt=system_prompt,
+                    max_tokens=300,
+                    temperature=0.7,
+                    enable_thinking=False
+                )
+                if ok and raw_text:
+                    cleaned_body = clean_threads_text(raw_text)
+                    final_body = smart_trim_threads_body(cleaned_body, max_chars=max_body_allowed)
+                    if is_valid_threads_caption(final_body, min_len=40):
+                        print(f"✅ [THREADS AI LOCAL SUCCESS] Janaan Tempatan Berjaya ({meta.get('elapsed_seconds', 0)}s).")
+                        return True, final_body
+                    else:
+                        print(f"⚠️ [THREADS AI LOCAL WARN] Percubaan {attempt} gagal tapisan kualiti Threads.")
+                else:
+                    print(f"⚠️ [THREADS AI LOCAL WARN] Ralat inferens tempatan: {raw_text}")
+            except Exception as e:
+                print(f"❌ [THREADS AI LOCAL EXCEPTION] Percubaan {attempt}: {e}")
+
+            time.sleep(1)
+
+        return False, None
+
+    def _call_openrouter_api(self, model_name: str, system_prompt: str, user_prompt: str, max_retries: int = 2) -> Tuple[bool, Optional[str]]:
+        """Memanggil endpoint OpenRouter API dengan kawalan sela masa dan percubaan semula."""
         if not self.base_url or not self.api_key or not model_name:
-            return False, None, "Konfigurasi OpenRouter (Base URL, API Key, Model) tidak lengkap dalam persekitaran."
+            return False, None
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json; charset=utf-8",
             "HTTP-Referer": "https://sembangpctech.local",
-            "X-Title": "Sembang PC & Tech Reddit Threads Storyteller",
+            "X-Title": "Sembang PC & Tech Threads Bot",
         }
 
         payload = {
@@ -197,127 +223,129 @@ class RedditThreadsAIPersona:
                 {"role": "system", "content": system_prompt.strip()},
                 {"role": "user", "content": user_prompt.strip()},
             ],
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens
+            "temperature": 0.68,
+            "max_tokens": 300,
         }
 
         url = f"{self.base_url}/chat/completions"
 
-        for attempt in range(2):
+        for attempt in range(1, max_retries + 1):
             try:
-                res = requests.post(url, json=payload, headers=headers, timeout=25)
+                res = requests.post(url, json=payload, headers=headers, timeout=20)
                 res.encoding = "utf-8"
 
-                if res.status_code == 429:
-                    wait_sec = 6 * (attempt + 1)
-                    print(f"  ⚠️ [THREADS AI 429] Model '{model_name}' sesak. Menunggu {wait_sec}s...")
-                    time.sleep(wait_sec)
+                if res.status_code in [429, 502, 503]:
+                    print(f"  ⚠️ [THREADS AI HTTP {res.status_code}] Model '{model_name}' sesak. Menunggu 2 saat (Percubaan {attempt}/{max_retries})...")
+                    time.sleep(2)
                     continue
 
                 if res.status_code == 200:
                     data = res.json()
                     if "choices" in data and len(data["choices"]) > 0:
                         content = data["choices"][0]["message"]["content"].strip()
-                        time.sleep(self.cooldown_delay)
-                        return True, content, "Berjaya"
+                        return True, content
                 else:
-                    err_snippet = res.text[:100]
-                    print(f"  ⚠️ [THREADS AI HTTP {res.status_code}]: {err_snippet}")
+                    print(f"  ⚠️ [THREADS AI HTTP {res.status_code}]: {res.text[:100]}")
                     time.sleep(2)
 
             except Exception as e:
                 print(f"  ⚠️ [THREADS AI EXCEPTION]: {e}")
                 time.sleep(2)
 
-        return False, None, f"Gagal mendapatkan respon daripada model {model_name}"
+        return False, None
 
-    def generate_caption(self, post_data: Dict[str, Any], temporal_ctx: Optional[Dict[str, Any]] = None) -> Tuple[bool, str]:
+    def generate_caption(self, product_data: Dict[str, Any]) -> Tuple[bool, str]:
         """
-        Menjana kapsyen mikro-blog Threads yang hidup dan bersahaja (Had Siling <= 480 Aksara)
-        dengan kawalan masa Malaysia dan model failover.
+        Menjana kapsyen penuh Threads bersama pautan Shopee (Jumlah WAJIB <= 480 aksara).
+        Memulangkan: (success_bool, full_threads_post_text)
         """
-        raw_title = str(post_data.get("title") or "Topik PC Pilihan").strip()
-        clean_title = re.sub(r'\s+', ' ', raw_title)[:80].strip()
-        cleaned_text = str(post_data.get("cleaned_text") or "").strip()
-        subreddit = str(post_data.get("subreddit") or "tech").strip()
+        raw_title = str(product_data.get("shopee_product_name") or product_data.get("title") or "Gajet Pilihan").strip()
+        clean_title = re.sub(r'\s+', ' ', raw_title)[:60].strip()
+        brand = product_data.get("shopee_brand") or product_data.get("brand") or "Shopee Preferred"
+        price = product_data.get("shopee_price") or product_data.get("price") or ""
+        aff_link = str(product_data.get("shopee_affiliate_link") or product_data.get("affiliate_link") or "").strip()
 
-        time_info = temporal_ctx if temporal_ctx else get_current_myt_details()
-        formatted_time = time_info.get("formatted_context", "Waktu Malaysia (MYT)")
+        price_str = f"RM {float(price):.2f}" if price and str(price).replace('.', '', 1).isdigit() else ""
 
-        hashtags_block = "\n\n#SembangPCTech #TechMY"
-        max_body_allowed = 480 - len(hashtags_block) - 5
+        # Bina komponen pautan & hashtag di hujung teks
+        link_part = f"\n\n🛒 Dapatkan di Shopee: {aff_link}" if aff_link else ""
+        hashtag_part = "\n\n#SembangPCTech #ShopeeMY"
+        footer = f"{link_part}{hashtag_part}"
+
+        # Hitung baki aksara maksimum untuk badan teks AI (Maksimum keseluruhan Threads = 480 aksara)
+        max_body_allowed = 480 - len(footer) - 5
+        if max_body_allowed > 260:
+            max_body_allowed = 260
+        elif max_body_allowed < 100:
+            max_body_allowed = 180
 
         fallback_body = (
-            f"Tengok perkongsian daripada komuniti r/{subreddit} ni pasal {clean_title[:35]}, memang kreatif betul cara dia solve masalah setup. "
-            f"Benda-benda detail macam ni yang selalu buat kita rasa gatal tangan nak troubleshoot atau mod meja sendiri. "
-            f"Korang pernah try idea pelik macam ni kat rig sendiri tak?"
+            f"Korang yang tengah nak kemaskan setup meja atau cari barang tech padu, tengok {clean_title} ni! "
+            f"Kualiti mantap dan sangat berbaloi untuk kegunaan harian. Korang dah upgrade setup meja belum?"
         )
-        fallback_full = f"{fallback_body[:max_body_allowed]}{hashtags_block}".strip()
-
-        if not self.api_key:
-            print("⚠️ [THREADS AI WARN] Kunci OpenRouter tiada. Mengaktifkan kapsyen sandaran.")
-            return True, fallback_full[:480]
-
-        system_prompt = f"""
-Anda ialah "Abang Din" di Meta Threads untuk saluran @SembangPCTech Malaysia.
-Format: MIKRO-BLOG SPONTAN & BERSAHAJA (Bercakap terus dengan audiens, ada rasa ingin tahu, humor santai, dan jiwa peminat PC tempatan).
-
-MAKLUMAT MASA SEMASA (MALAYSIA):
-{formatted_time}
-
-PANDUAN PENULISAN THREADS (HAD KETAT KESELURUHAN <= 450 AKSARA):
-1. GAYA BAHASA: 100% Bahasa Melayu santai komuniti tech tempatan ("Tengok idea ni...", "Gatal tangan rasa nak try...", "Korang rasa berbaloi ke buat macam ni?").
-2. DILARANG SAMA SEKALI menggunakan perkataan Bahasa Indonesia ("bisa", "banget", "nggak", "ngak", "gimana", "komputer jinjing", "ponsel", "kamu", "anda").
-3. STRUKTUR SPONTAN (BEBAS & TIDAK BERULANG):
-   - Tulis 2 hingga 4 ayat penceritaan ringkas mengulas keunikan, lawak, atau kehebatan topik Reddit ini.
-   - Boleh menyelitkan sedikit bebelan manja, rasa kagum, atau nostalgia Abang Din.
-   - Akhiri dengan 1 soalan bersahaja untuk memancing komen pengikut Threads.
-4. PANTANGAN KETAT:
-   - DILARANG letak link/URL.
-   - DILARANG letak mukadimah AI (DILARANG tulis "Berikut adalah...", "Post Threads:", dsb.).
-   - TERUS TULIS AYAT KANDUNGAN.
-   - Had panjang teks badan WAJIB berada di antara 150 hingga 380 aksara sahaja (sebelum ditambah hashtag).
-"""
 
         user_prompt = f"""
-Topik Reddit r/{subreddit}:
-- Tajuk: {clean_title}
-- Ringkasan Kisah/Visual: {cleaned_text[:300] if cleaned_text else 'Kongsian inovasi visual perkakasan/setup'}
+Sila buatkan 1 hantaran mikro-blog Threads santai gaya Sembang PC & Tech (180 - 240 aksara sahaja) untuk produk ini:
+- Produk: {clean_title}
+- Jenama: {brand}
+- Info Harga: {price_str if price_str else 'Harga Berbaloi'}
 
-Tulis 1 hantaran mikro Threads yang spontan, bersahaja dan hidup (150 - 380 aksara badan):
+Peringatan: JANGAN letak pautan/link. Akhiri dengan 1 soalan santai untuk interaksi pembaca.
 """
 
-        models_queue = [m for m in [self.model_primary, self.model_fallback] if m]
+        # =====================================================================
+        # TIER 1: CUBA LOCAL LLM (5X RETRY)
+        # =====================================================================
+        local_ok, local_body = self._call_local_llm(SYSTEM_PROMPT, user_prompt, max_body_allowed=max_body_allowed)
+        if local_ok and local_body:
+            full_post = f"{local_body}{footer}".strip()
+            if len(full_post) > 480:
+                excess = len(full_post) - 480
+                trimmed_body = smart_trim_threads_body(local_body, max_chars=len(local_body) - excess - 5)
+                full_post = f"{trimmed_body}{footer}".strip()
+            return True, full_post
 
-        for model_idx, current_model in enumerate(models_queue, 1):
-            print(f"🧵 [THREADS AI] Mencuba Model {model_idx}/{len(models_queue)}: '{current_model}'...")
-            ok_call, raw_content, msg = self._call_llm_api(current_model, system_prompt, user_prompt)
+        print("🌐 [THREADS AI NOTICE] Local LLM tidak tersedia atau gagal. Mengaktifkan saluran OpenRouter...")
+
+        # =====================================================================
+        # TIER 2: FALLBACK OPENROUTER PIPELINE
+        # =====================================================================
+        openrouter_pipeline = [
+            (self.model_primary, 3, "Primary"),
+            (self.model_fallback_1, 2, "Fallback 1"),
+            (self.model_fallback_2, 2, "Fallback 2"),
+            (self.model_fallback_3, 2, "Fallback 3"),
+        ]
+
+        active_models = [(m, retries, label) for m, retries, label in openrouter_pipeline if m]
+
+        for model_name, retries, label in active_models:
+            print(f"🤖 [THREADS AI OPENROUTER] Mencuba Model [{label}]: '{model_name}' ({retries}x cubaan, sela 2s)...")
+            ok_call, raw_content = self._call_openrouter_api(model_name, SYSTEM_PROMPT, user_prompt, max_retries=retries)
 
             if ok_call and raw_content:
                 cleaned_body = clean_threads_text(raw_content)
-                trimmed_body = smart_trim_threads_body(cleaned_body, max_chars=max_body_allowed)
+                final_body = smart_trim_threads_body(cleaned_body, max_chars=max_body_allowed)
 
-                if "#SembangPCTech" not in trimmed_body:
-                    full_post = f"{trimmed_body}{hashtags_block}".strip()
-                else:
-                    full_post = trimmed_body
+                if is_valid_threads_caption(final_body, min_len=40):
+                    full_post = f"{final_body}{footer}".strip()
+                    if len(full_post) > 480:
+                        excess = len(full_post) - 480
+                        final_body = smart_trim_threads_body(final_body, max_chars=len(final_body) - excess - 5)
+                        full_post = f"{final_body}{footer}".strip()
 
-                if len(full_post) > 480:
-                    excess = len(full_post) - 480
-                    trimmed_body = smart_trim_threads_body(trimmed_body, max_chars=len(trimmed_body) - excess - 5)
-                    full_post = f"{trimmed_body}{hashtags_block}".strip()
-
-                is_valid, reason = is_valid_threads_caption(full_post)
-
-                if is_valid:
-                    print(f"✅ [THREADS AI SUCCESS] Kapsyen Threads berjaya dijana ({len(full_post)}/480 aksara | Model: '{current_model}').")
+                    print(f"✅ [THREADS AI SUCCESS] Kapsyen Threads berjaya dijana ({len(full_post)}/480 aksara | Model: '{model_name}').")
                     return True, full_post
                 else:
-                    print(f"⚠️ [THREADS AI GUARDRAIL REJECT]: {reason}. Mencuba pusingan seterusnya...")
+                    print(f"⚠️ [THREADS AI GLITCH] Teks gagal tapisan kualiti untuk model '{model_name}'.")
 
-        print("🛡️ [THREADS AI FALLBACK] Mengaktifkan kapsyen Threads sandaran selamat.")
-        return True, fallback_full[:480]
+        # =====================================================================
+        # TIER 3: STATIK FALLBACK KESELAMATAN
+        # =====================================================================
+        print("🛡️ [THREADS AI FALLBACK] Mengaktifkan kapsyen Threads sandaran bersih.")
+        full_fallback = f"{fallback_body}{footer}".strip()
+        return True, full_fallback[:480]
 
 
 # Singleton instance untuk kegunaan modular
-reddit_threads_ai = RedditThreadsAIPersona()
+shopee_threads_ai = ShopeeThreadsAIPersona()

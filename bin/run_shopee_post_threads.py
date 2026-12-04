@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
 Shopee Feed Auto-Poster: Step 3 (Threads Module)
-Workflow Runner:
-1. Read 'temp/shopee_payload.json'.
-2. Validate and ensure Threads character limit <= 500 characters.
-3. Step A: Create Threads Media Container via Graph API.
-4. Step B: Publish container to Threads profile.
-5. Output 'POST ID :' for GitHub Actions tracking.
-6. Update 'post_results.threads' inside 'temp/shopee_payload.json'.
+Lokasi Fail: bin/run_shopee_post_threads.py
+
+Aliran Kerja (Workflow Runner):
+1. Membaca fail 'temp/shopee_payload.json'.
+2. Membaca Token Akses Threads secara dinamik terus daripada Upstash Redis ('auth:threads:access_token')
+   dengan sandaran (fallback) kepada pembolehubah persekitaran THREADS_ACCESS_TOKEN / META_PAGE_ACCESS_TOKEN.
+3. Memastikan had aksara Threads dipatuhi (<= 500 aksara).
+4. Langkah A: Cipta Media Container Threads melalui Graph API (Imej atau Teks).
+5. Langkah B: Terbitkan container ke suapan profil Threads rasmi.
+6. Kemas kini status hantaran ke 'post_results.threads' dalam fail 'temp/shopee_payload.json'.
 """
 
 import os
@@ -16,6 +19,7 @@ import json
 import time
 import requests
 from pathlib import Path
+from typing import Optional, Tuple
 from dotenv import load_dotenv
 
 # 1. Konfigurasi Laluan Projek & Environment
@@ -29,18 +33,64 @@ if env_local.exists():
 else:
     load_dotenv()
 
+# Import modul utiliti Redis daripada src/
+from src.shopee_redis_filter import get_redis_config
+
 PAYLOAD_FILE = PROJECT_ROOT / "temp" / "shopee_payload.json"
 THREADS_GRAPH_URL = "https://graph.threads.net/v1.0"
 
 
-def get_threads_credentials():
-    """Membaca kelayakan Threads secara dinamik daripada persekitaran."""
+def get_redis_threads_access_token() -> Optional[str]:
+    """
+    Membaca token akses Threads aktif secara terus daripada Upstash Redis
+    menggunakan kunci 'auth:threads:access_token'.
+    """
+    redis_url, redis_token, err = get_redis_config()
+    if err or not redis_url or not redis_token:
+        return None
+
+    endpoint = f"{redis_url}/"
+    headers = {
+        "Authorization": f"Bearer {redis_token}",
+        "Content-Type": "application/json"
+    }
+    payload = ["GET", "auth:threads:access_token"]
+
+    try:
+        res = requests.post(endpoint, json=payload, headers=headers, timeout=10)
+        if res.status_code == 200:
+            result = res.json().get("result")
+            if result and str(result) != "null" and len(str(result).strip()) > 10:
+                token_val = str(result).strip()
+                print("🔑 [THREADS TOKEN] Berjaya membaca token aktif dinamik daripada Redis ('auth:threads:access_token').")
+                return token_val
+    except Exception as e:
+        print(f"⚠️ [THREADS TOKEN WARN] Gagal membaca token Threads dari Redis: {e}")
+
+    return None
+
+
+def get_threads_credentials() -> Tuple[str, str]:
+    """
+    Membaca User ID dan Access Token Threads secara dinamik:
+    1. Keutamaan Token: Upstash Redis ('auth:threads:access_token').
+    2. Fallback Token: THREADS_ACCESS_TOKEN atau META_PAGE_ACCESS_TOKEN daripada env.
+    """
     user_id = os.getenv("THREADS_USER_ID", "").strip()
-    access_token = (
-        os.getenv("THREADS_ACCESS_TOKEN", "").strip()
-        or os.getenv("META_PAGE_ACCESS_TOKEN", "").strip()
-    )
-    return user_id, access_token
+
+    # 1. Cuba dapatkan token dari Redis dahulu
+    access_token = get_redis_threads_access_token()
+
+    # 2. Jika tiada di Redis, gunakan pembolehubah persekitaran (env)
+    if not access_token:
+        access_token = (
+            os.getenv("THREADS_ACCESS_TOKEN", "").strip()
+            or os.getenv("META_PAGE_ACCESS_TOKEN", "").strip()
+        )
+        if access_token:
+            print("🔑 [THREADS TOKEN] Menggunakan token fallback daripada persekitaran (env).")
+
+    return user_id, access_token or ""
 
 
 def smart_trim_threads_limit(text: str, max_chars: int = 495) -> str:
@@ -64,7 +114,7 @@ def smart_trim_threads_limit(text: str, max_chars: int = 495) -> str:
     return trimmed[:max_chars - 3] + "..."
 
 
-def post_to_threads(user_id: str, access_token: str, caption: str, image_url: str = ""):
+def post_to_threads(user_id: str, access_token: str, caption: str, image_url: str = "") -> Tuple[bool, Any]:
     """
     Menghantar hantaran ke akaun Threads rasmi melalui 2-Step Container Flow.
     """
@@ -181,7 +231,7 @@ def run_threads_posting():
 
     user_id, access_token = get_threads_credentials()
     if not user_id or not access_token:
-        print("⚠️ [THREADS SKIP] Kunci THREADS_USER_ID atau THREADS_ACCESS_TOKEN tiada dalam env. Langkau.")
+        print("⚠️ [THREADS SKIP] Kunci THREADS_USER_ID atau THREADS_ACCESS_TOKEN tiada dalam env/Redis. Langkau.")
         payload.setdefault("post_results", {})["threads"] = {
             "status": "failed",
             "error": "Konfigurasi token/User ID Threads tidak lengkap."
